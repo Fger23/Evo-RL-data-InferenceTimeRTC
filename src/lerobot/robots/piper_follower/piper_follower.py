@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import math
 import time
 from functools import cached_property
 
@@ -33,6 +34,7 @@ from lerobot.utils.piper_sdk import (
     unit_to_milli,
     wait_enable_piper,
 )
+from lerobot.utils.piper_teleop import PiperTeleopFeedback
 from lerobot.utils.utils import enter_pressed, move_cursor_up
 
 from ..robot import Robot
@@ -41,6 +43,11 @@ from .config_piper_follower import PiperFollowerConfig, PiperXFollowerConfig
 logger = logging.getLogger(__name__)
 PIPER_CALIB_KEYS = list(PIPER_ACTION_KEYS)
 PIPER_CALIB_IDS = {key: idx for idx, key in enumerate(PIPER_CALIB_KEYS)}
+
+
+def _validate_teleop_alignment_action(action: RobotAction) -> None:
+    if set(action) != set(PIPER_JOINT_ACTION_KEYS) or not all(map(math.isfinite, action.values())):
+        raise ValueError("PiPER alignment requires exactly six finite joint targets.")
 
 
 class PiperFollower(Robot):
@@ -55,6 +62,9 @@ class PiperFollower(Robot):
         self._is_connected = False
         self._last_mode_refresh_t = 0.0
         self._teleop_send_only_mode = False
+        self._teleop_joint_feedback = False
+        self._teleop_alignment_mode = False
+        self._can_feedback: PiperTeleopFeedback | None = None
 
         interface_cls, _ = get_piper_sdk()
         self.arm = interface_cls(
@@ -94,17 +104,24 @@ class PiperFollower(Robot):
             raise RuntimeError("teleop send-only mode must be configured before connecting the robot.")
         self._teleop_send_only_mode = enabled
 
+    def set_teleop_joint_feedback(self) -> None:
+        if self._is_connected:
+            raise RuntimeError("PiPER teleop feedback must be configured before connecting the follower.")
+        self._teleop_joint_feedback = True
+
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
-        self.arm.ConnectPort(start_thread=not self._teleop_send_only_mode)
-        if self.config.startup_sleep_s > 0:
-            time.sleep(self.config.startup_sleep_s)
-        if not self._teleop_send_only_mode:
-            guard_piper_ctrl_mode_on_connect(arm=self.arm, interface_name=self.config.port)
-
-        self._is_connected = True
+        receive_feedback = self._teleop_joint_feedback or not self._teleop_send_only_mode
         connected_cameras = []
         try:
+            if self._teleop_joint_feedback:
+                self._can_feedback = PiperTeleopFeedback(self.arm)
+            self.arm.ConnectPort(start_thread=receive_feedback)
+            if self.config.startup_sleep_s > 0:
+                time.sleep(self.config.startup_sleep_s)
+            if receive_feedback:
+                guard_piper_ctrl_mode_on_connect(arm=self.arm, interface_name=self.config.port)
+            self._is_connected = True
             self.configure()
             should_auto_calibrate = not self.is_calibrated and calibrate and self.config.require_calibration
             if should_auto_calibrate:
@@ -117,23 +134,54 @@ class PiperFollower(Robot):
             # This keeps connect(calibrate=False) commandable for callers that only want to skip interactive calibration.
             should_enable = self.config.enable_on_connect
             if should_enable:
-                if self._teleop_send_only_mode:
+                if not receive_feedback:
                     self.arm.EnablePiper()
                 elif not self._wait_enable(self.config.enable_timeout_s):
+                    if self._teleop_joint_feedback:
+                        raise RuntimeError(f"[{self.config.port}] PiPER follower did not enable for teleop.")
                     logger.warning("Piper follower did not report enabled state before timeout.")
 
             if not self._teleop_send_only_mode:
                 for cam in self.cameras.values():
                     cam.connect()
                     connected_cameras.append(cam)
-        except Exception:
-            self.arm.DisconnectPort()
+        except BaseException:
+            self._close_can()
             for cam in connected_cameras:
                 cam.disconnect()
             self._is_connected = False
             raise
 
         logger.info("%s connected.", self)
+
+    @check_if_not_connected
+    def get_teleop_joint_feedback(self) -> dict[str, float] | None:
+        if self._can_feedback is None:
+            raise RuntimeError("PiPER follower was connected without teleop feedback.")
+        if self._can_feedback.ctrl_mode() != 0x01:
+            return None
+        pose = self._can_feedback.joint_positions()
+        return None if pose is None else self._joint_positions_to_action(pose)
+
+    def _joint_positions_to_action(self, pose: dict[str, float]) -> dict[str, float]:
+        if self._use_uncalibrated_passthrough():
+            return pose
+        if not self.is_calibrated:
+            raise RuntimeError(f"{self} needs calibration before PiPER teleop.")
+        for key in pose:
+            cal = self.calibration[key]
+            centered = pose[key] - self._from_calibration_units(cal.homing_offset)
+            pose[key] = -centered if cal.drive_mode else centered
+        return pose
+
+    def _close_can(self) -> None:
+        try:
+            self.arm.DisconnectPort()
+        finally:
+            if self._can_feedback is not None:
+                self._can_feedback.close()
+                self._can_feedback = None
+            self._is_connected = False
 
     def _use_uncalibrated_passthrough(self) -> bool:
         return not self.is_calibrated and not self.config.require_calibration
@@ -188,12 +236,16 @@ class PiperFollower(Robot):
     def configure(self) -> None:
         self._send_motion_mode()
 
-    def _send_motion_mode(self) -> None:
-        mit_mode = 0xAD if self.config.high_follow else 0x00
+    def _send_motion_mode(self, *, teleop_alignment: bool = False) -> None:
+        mit_mode = 0xAD if self.config.high_follow and not teleop_alignment else 0x00
         self.arm.MotionCtrl_2(0x01, 0x01, self.config.speed_ratio, mit_mode)
+        self._teleop_alignment_mode = teleop_alignment
         self._last_mode_refresh_t = time.monotonic()
 
     def _refresh_motion_mode_if_needed(self) -> None:
+        if self._teleop_alignment_mode:
+            self._send_motion_mode()
+            return
         interval_s = self.config.mode_refresh_interval_s
         if interval_s <= 0:
             return
@@ -233,6 +285,12 @@ class PiperFollower(Robot):
         target = home_deg + centered
         return min(max_deg, max(min_deg, target))
 
+    def _joint_commands(self, action: RobotAction) -> tuple[int, ...]:
+        joint_keys = PIPER_JOINT_ACTION_KEYS
+        if self._use_uncalibrated_passthrough():
+            return tuple(unit_to_milli(action[key]) for key in joint_keys)
+        return tuple(unit_to_milli(self._offset_to_target(key, action[key])) for key in joint_keys)
+
     def _record_ranges_of_motion(self) -> tuple[dict[str, float], dict[str, float]]:
         current = self._read_raw_observation()
         mins = current.copy()
@@ -267,6 +325,26 @@ class PiperFollower(Robot):
         return obs
 
     @check_if_not_connected
+    def send_teleop_alignment_target(self, action: RobotAction) -> RobotAction:
+        """Send one absolute joint target in firmware position-speed mode."""
+        _validate_teleop_alignment_action(action)
+        pose = self.get_teleop_joint_feedback()
+        if pose is None or not all(
+            key in pose and math.isfinite(pose[key]) for key in PIPER_JOINT_ACTION_KEYS
+        ):
+            raise RuntimeError(
+                f"[{self.config.port}] PiPER alignment requires fresh follower joint feedback."
+            )
+
+        joint_commands = self._joint_commands(action)
+        command_pose = dict(zip(PIPER_JOINT_ACTION_KEYS, map(milli_to_unit, joint_commands), strict=True))
+        sent_action = self._joint_positions_to_action(command_pose)
+
+        self._send_motion_mode(teleop_alignment=True)
+        self.arm.JointCtrl(*joint_commands)
+        return sent_action
+
+    @check_if_not_connected
     def send_action(self, action: RobotAction) -> RobotAction:
         if not self.is_calibrated and not self._use_uncalibrated_passthrough():
             raise RuntimeError(
@@ -280,11 +358,7 @@ class PiperFollower(Robot):
         joint_keys = PIPER_JOINT_ACTION_KEYS
         has_all_joints = all(key in action for key in joint_keys)
         if has_all_joints:
-            if self._use_uncalibrated_passthrough():
-                joint_targets = [action[key] for key in joint_keys]
-            else:
-                joint_targets = [self._offset_to_target(key, action[key]) for key in joint_keys]
-            joint_commands = [unit_to_milli(value) for value in joint_targets]
+            joint_commands = self._joint_commands(action)
             self.arm.JointCtrl(*joint_commands)
             sent_action.update(
                 {key: milli_to_unit(raw) for key, raw in zip(joint_keys, joint_commands, strict=True)}
@@ -314,11 +388,10 @@ class PiperFollower(Robot):
             if self.config.disable_on_disconnect:
                 self.arm.DisableArm(7)
         finally:
-            self.arm.DisconnectPort()
+            self._close_can()
             for cam in self.cameras.values():
                 if cam.is_connected:
                     cam.disconnect()
-            self._is_connected = False
             logger.info("%s disconnected.", self)
 
 

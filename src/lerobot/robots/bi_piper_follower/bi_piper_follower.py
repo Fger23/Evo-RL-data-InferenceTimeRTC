@@ -24,6 +24,7 @@ from lerobot.robots.piper_follower import (
     PiperXFollower,
     PiperXFollowerConfig,
 )
+from lerobot.robots.piper_follower.piper_follower import _validate_teleop_alignment_action
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
@@ -116,11 +117,30 @@ class BiPiperFollower(Robot):
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
         self.left_arm.connect(calibrate)
-        self.right_arm.connect(calibrate)
+        try:
+            self.right_arm.connect(calibrate)
+        except BaseException:
+            self.left_arm.disconnect()
+            raise
 
     def set_teleop_send_only_mode(self, enabled: bool) -> None:
         self.left_arm.set_teleop_send_only_mode(enabled)
         self.right_arm.set_teleop_send_only_mode(enabled)
+
+    def set_teleop_joint_feedback(self) -> None:
+        self.left_arm.set_teleop_joint_feedback()
+        self.right_arm.set_teleop_joint_feedback()
+
+    @check_if_not_connected
+    def get_teleop_joint_feedback(self) -> dict[str, float] | None:
+        left = self.left_arm.get_teleop_joint_feedback()
+        right = self.right_arm.get_teleop_joint_feedback()
+        if left is None or right is None:
+            return None
+        return {
+            **{f"left_{key}": value for key, value in left.items()},
+            **{f"right_{key}": value for key, value in right.items()},
+        }
 
     @property
     def is_calibrated(self) -> bool:
@@ -148,6 +168,30 @@ class BiPiperFollower(Robot):
         return obs_dict
 
     @check_if_not_connected
+    def send_teleop_alignment_target(self, action: RobotAction) -> RobotAction:
+        """Send one complete joint target to each addressed arm."""
+        if not action or not all(key.startswith(("left_", "right_")) for key in action):
+            raise ValueError("Bimanual PiPER alignment requires left_ or right_ joint targets.")
+
+        arms = {"left_": self.left_arm, "right_": self.right_arm}
+        targets = {
+            prefix: {
+                key.removeprefix(prefix): value for key, value in action.items() if key.startswith(prefix)
+            }
+            for prefix in arms
+        }
+        for side_action in targets.values():
+            if side_action:
+                _validate_teleop_alignment_action(side_action)
+
+        sent_action = {}
+        for prefix, arm in arms.items():
+            if targets[prefix]:
+                sent = arm.send_teleop_alignment_target(targets[prefix])
+                sent_action.update({f"{prefix}{key}": value for key, value in sent.items()})
+        return sent_action
+
+    @check_if_not_connected
     def send_action(self, action: RobotAction) -> RobotAction:
         left_action: RobotAction = {}
         right_action: RobotAction = {}
@@ -166,8 +210,10 @@ class BiPiperFollower(Robot):
 
     @check_if_not_connected
     def disconnect(self):
-        self.left_arm.disconnect()
-        self.right_arm.disconnect()
+        try:
+            self.left_arm.disconnect()
+        finally:
+            self.right_arm.disconnect()
 
 
 class BiPiperXFollower(BiPiperFollower):

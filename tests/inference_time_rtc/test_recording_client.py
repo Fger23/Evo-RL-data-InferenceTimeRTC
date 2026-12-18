@@ -10,10 +10,11 @@ import grpc
 import numpy as np
 import pytest
 
-from lerobot.inference_time_rtc.configs import InferenceTimeRTCConfig
+from lerobot.inference_time_rtc.configs import InferenceTimeRTCConfig, RTCRecoveryConfig
 from lerobot.inference_time_rtc.protocol import (
     CHECKPOINT_PATH_HEADER,
     CHECKPOINT_SELECTION_HEADER,
+    CURRENT_POSE_RECOVERY_HEADER,
     POLICY_TYPE_HEADER,
     PROTOCOL_VERSION,
     SESSION_HEADER,
@@ -61,7 +62,10 @@ class MockRTC(services_pb2_grpc.AsyncInferenceServicer):
         if metadata.get("rtc-command") == "close" and metadata.get(SESSION_HEADER) == self.owner:
             self.pending = None
             self.owner = None
-        ready = (("rtc-protocol", PROTOCOL_VERSION), (POLICY_TYPE_HEADER, "pi05"))
+        ready = (
+            ("rtc-protocol", PROTOCOL_VERSION), (POLICY_TYPE_HEADER, "pi05"),
+            (CURRENT_POSE_RECOVERY_HEADER, "1"),
+        )
         if self.advertise_selection:
             ready += ((CHECKPOINT_SELECTION_HEADER, "1"),)
         context.send_initial_metadata(ready)
@@ -309,6 +313,84 @@ def test_exhaustion_latches_motion_while_inference_continues_until_explicit_rese
         assert not client.motion_paused
         assert service.observations[-1].prev_chunk_left_over is None
         assert due_action(client, 13) is not None
+
+
+@pytest.mark.parametrize("outcome", ["resume", "takeover", "expired"])
+def test_rollout_recovers_with_fresh_pose_and_full_chunk_or_defers_to_takeover(outcome, monkeypatch):
+    service = MockRTC()
+    service.block_requests.update({1, 2})
+    with running_client(
+        service,
+        actions_per_chunk=50,
+        rtc=InferenceTimeRTCConfig(execution_horizon=20, queue_threshold=30),
+        recovery=RTCRecoveryConfig(enabled=True),
+    ) as (client, service):
+        bootstrap(client)
+        for timestep in range(20):
+            assert due_action(client, timestep) is not None
+        wait_until(lambda: len(service.observations) == 2)
+        for timestep in range(20, 50):
+            assert due_action(client, timestep) is not None
+        assert due_action(client, 50) is None
+        assert client.motion_paused
+
+        fresh = {"j1.pos": 14.0, "j2.pos": 25.0}
+        assert client.get_action(fresh, "task", 51) is None
+        service.release.set()
+        wait_until(lambda: client._pending_recovery is not None)
+        recovery = service.observations[2]
+        assert recovery.observation == {**fresh, "task": "task"}
+        assert recovery.prev_chunk_left_over is None
+        assert recovery.recovery_prefix_steps == recovery.inference_delay == 6
+        assert recovery.start_step == 51
+
+        if outcome == "takeover":
+            client.pause()
+            client.reset()
+            assert client.get_action(observation(), "task", 52) is None
+            wait_until(lambda: client.action_ready)
+            assert service.observations[3].recovery_prefix_steps == 0
+            assert due_action(client, 53) == {"j1.pos": 3100.0, "j2.pos": 3101.0}
+        elif outcome == "expired":
+            expired_snapshot, _ = client._pending_recovery
+            expired = client._recovery_expired
+            monkeypatch.setattr(
+                client, "_recovery_expired", lambda snapshot: snapshot is expired_snapshot or expired(snapshot)
+            )
+            assert client.get_action(fresh, "task", 52) is None
+            assert client.motion_paused
+            wait_until(lambda: client._pending_recovery is not None)
+            assert client.get_action(fresh, "task", 53) == {"j1.pos": 3100.0, "j2.pos": 3101.0}
+            assert service.observations[3].recovery_prefix_steps == 6
+            assert client._buffer.qsize() == 49
+        else:
+            assert client.get_action(fresh, "task", 52) == {"j1.pos": 2100.0, "j2.pos": 2101.0}
+            assert client.last_reservation.chunk_index == 0
+            assert client.last_reservation.request_id == 2
+            assert client._buffer.qsize() == 49
+            assert len(service.instructions) == 1
+
+
+def test_late_rollout_chunk_leaves_old_actions_to_drain_before_recovery():
+    service = MockRTC()
+    service.block_requests.add(1)
+    with running_client(service, recovery=RTCRecoveryConfig(enabled=True, prefix_steps=3)) as (client, service):
+        bootstrap(client)
+        for timestep in range(4):
+            assert due_action(client, timestep) is not None
+        wait_until(lambda: len(service.observations) == 2)
+        for timestep in range(4, 7):
+            assert due_action(client, timestep) is not None
+        service.release.set()
+        wait_until(lambda: client._buffer.draining)
+        for timestep in range(7, 10):
+            assert due_action(client, timestep) is not None
+            assert client.last_reservation.request_id == 0
+        assert len(service.observations) == 2
+        assert due_action(client, 10) is None
+        assert due_action(client, 11) is None
+        wait_until(lambda: client._pending_recovery is not None)
+        assert due_action(client, 12) == {"j1.pos": 2100.0, "j2.pos": 2101.0}
 
 
 def test_invalid_result_holds_and_allows_human_takeover_before_recovery():

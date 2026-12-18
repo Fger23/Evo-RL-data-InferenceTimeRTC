@@ -63,9 +63,9 @@ lerobot-record \
 """
 
 import logging
-from datetime import datetime
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from pprint import pformat
 
@@ -125,15 +125,15 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME
 from lerobot.utils.control_utils import (
     init_keyboard_listener,
-    is_headless,
     sanity_check_bimanual_piper_pair,
     sanity_check_dataset_name,
     sanity_check_dataset_robot_compatibility,
 )
 from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.piper_teleop import PiperDirectFollow, start_piper_teleop
 from lerobot.utils.recording_annotations import (
     infer_collector_policy_id,
     normalize_episode_success_label,
@@ -231,6 +231,8 @@ class RecordConfig:
     intervention_state_machine_enabled: bool = True
     # Keyboard key used to toggle entering/leaving intervention.
     intervention_toggle_key: str = "i"
+    # Mark training intervals independently of intervention or inference mode.
+    rlt_phase_toggle_key: str = "r"
     # Whether to capture episode-level success/failure labels from keyboard.
     enable_episode_outcome_labeling: bool = False
     # Keyboard key to mark the current episode as success and end it.
@@ -274,6 +276,20 @@ class RecordConfig:
         sanity_check_bimanual_piper_pair(self.robot, self.teleop)
         if not self.intervention_toggle_key or len(self.intervention_toggle_key) != 1:
             raise ValueError("`intervention_toggle_key` must be a single character.")
+        if (
+            not self.rlt_phase_toggle_key
+            or len(self.rlt_phase_toggle_key) != 1
+            or self.rlt_phase_toggle_key.isspace()
+        ):
+            raise ValueError("`rlt_phase_toggle_key` must be a single non-whitespace character.")
+        if self.rlt_phase_toggle_key.lower() in {
+            self.intervention_toggle_key.lower(),
+            self.episode_success_key.lower(),
+            self.episode_failure_key.lower(),
+        }:
+            raise ValueError(
+                "`rlt_phase_toggle_key` must be distinct from intervention and episode outcome keys."
+            )
 
         if self.enable_episode_outcome_labeling:
             label_key_bindings = {
@@ -438,6 +454,12 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
         action_names = dataset_features[ACTION]["names"]
         action_names = list(robot.action_features) if action_names is None else list(action_names)
         _ensure_human_inloop_compatible_features(dataset_features, action_feature_names=action_names)
+    for name, dtype in (("rlt_phase", "bool"), ("rlt_phase_id", "int64"), ("rlt_applied", "bool")):
+        dataset_features[f"complementary_info.{name}"] = {
+            "dtype": dtype,
+            "shape": (1,),
+            "names": [name],
+        }
     if cfg.enable_collector_policy_id:
         dataset_features["complementary_info.collector_policy_id"] = {
             "dtype": "string",
@@ -459,11 +481,29 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
     listener = None
     policy_sync_executor = None
     remote_policy_client = None
+    events = {}
+    rlt_phase_annotations_enabled = True
+    uses_firmware_leader_mode = getattr(teleop, "uses_firmware_leader_mode", False)
+    manual_piper_pkl = (
+        uses_firmware_leader_mode
+        and cfg.dataset.storage == "pkl"
+        and cfg.policy is None
+        and not cfg.remote_policy.enable
+    )
 
     try:
         cfg.remote_policy.rename_map = cfg.dataset.rename_map
         if cfg.dataset.storage == "pkl":
             sanity_check_dataset_name(cfg.dataset.repo_id, cfg.policy)
+            if manual_piper_pkl:
+                capture_root = (
+                    HF_LEROBOT_HOME / cfg.dataset.repo_id
+                    if cfg.dataset.root is None
+                    else Path(cfg.dataset.root)
+                )
+                if capture_root.exists() or capture_root.is_symlink():
+                    raise FileExistsError(f"PKL capture directory already exists: {capture_root}")
+                start_piper_teleop(teleop, robot)
             dataset = PklDataset.create(
                 repo_id=cfg.dataset.repo_id,
                 fps=cfg.dataset.fps,
@@ -486,6 +526,28 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 vcodec=cfg.dataset.vcodec,
             )
+            rlt_feature_keys = {
+                "complementary_info.rlt_phase",
+                "complementary_info.rlt_phase_id",
+                "complementary_info.rlt_applied",
+            }
+            missing_rlt_features = rlt_feature_keys - dataset.features.keys()
+            if missing_rlt_features:
+                if rtc_recording and cfg.remote_policy.rlt.enabled:
+                    raise ValueError(
+                        "Cannot resume RLT recording into a legacy dataset missing RLT metadata; "
+                        "create a new capture with interval annotations. Existing rows are not migrated."
+                    )
+                # Preserve the old schema and historical rows exactly. Do not
+                # manufacture interval labels for recordings made before RLT.
+                for key in missing_rlt_features:
+                    dataset_features.pop(key, None)
+                rlt_phase_annotations_enabled = False
+                logging.warning(
+                    "Resuming a legacy dataset without complete RLT metadata: RLT interval marking is disabled. "
+                    "Create a new capture or explicitly annotate a separate dataset for RLT training; "
+                    "existing rows and schema are preserved."
+                )
 
             if hasattr(robot, "cameras") and len(robot.cameras) > 0:
                 dataset.start_image_writer(
@@ -553,9 +615,15 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             remote_policy_client.start()
             if cfg.collector_policy_id_policy in (None, cfg.remote_policy.pretrained_name_or_path):
                 collector_policy_id_policy = remote_policy_client.policy_id
-        robot.connect()
-        if teleop is not None:
-            teleop.connect()
+        if not manual_piper_pkl:
+            if uses_firmware_leader_mode:
+                robot.set_teleop_joint_feedback()
+            robot.connect()
+        if teleop is not None and not manual_piper_pkl:
+            if uses_firmware_leader_mode:
+                teleop.connect(for_policy=cfg.policy is not None or remote_policy_client is not None)
+            else:
+                teleop.connect()
         if remote_policy_client is not None and not rtc_recording:
             remote_policy_client.start()
         on_record_connected = getattr(cfg, "_on_record_connected", None)
@@ -579,14 +647,27 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             intervention_toggle_key=cfg.intervention_toggle_key,
             episode_success_key=cfg.episode_success_key if cfg.enable_episode_outcome_labeling else None,
             episode_failure_key=cfg.episode_failure_key if cfg.enable_episode_outcome_labeling else None,
+            rlt_phase_toggle_key=cfg.rlt_phase_toggle_key,
         )
 
-        with action_logging, (nullcontext() if cfg.dataset.storage == "pkl" else VideoEncodingManager(dataset)):
+        def run_episode_loop(**options):
+            if not manual_piper_pkl:
+                return record_loop(**options)
+            if options["control_time_s"] <= 0:
+                return 0
+            with PiperDirectFollow(teleop, robot, events) as direct_follow:
+                recorded_steps = record_loop(**options, piper_direct_follow=direct_follow)
+            events["exit_early"] = False
+            return recorded_steps
+
+        with action_logging, nullcontext() if cfg.dataset.storage == "pkl" else VideoEncodingManager(dataset):
             recorded_episodes = 0
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 events["episode_outcome"] = None
+                events["toggle_rlt_phase"] = False
+                events["rlt_phase_recording"] = False
                 log_say(f"Recording episode {dataset.num_episodes}", cfg.play_sounds)
-                record_loop(
+                recorded_steps = run_episode_loop(
                     robot=robot,
                     events=events,
                     fps=cfg.dataset.fps,
@@ -610,9 +691,17 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     acp_inference=cfg.acp_inference,
                     communication_retry_timeout_s=cfg.communication_retry_timeout_s,
                     communication_retry_interval_s=cfg.communication_retry_interval_s,
+                    rlt_phase_annotations_enabled=rlt_phase_annotations_enabled,
                 )
                 if rtc_recording:
                     remote_policy_client.pause()
+
+                if uses_firmware_leader_mode and recorded_steps == 0:
+                    logging.warning("No PiPER commands were recorded; discarding the empty episode.")
+                    dataset.clear_episode_buffer()
+                    events["rerecord_episode"] = False
+                    events["exit_early"] = False
+                    continue
 
                 episode_success = None
                 if cfg.enable_episode_outcome_labeling:
@@ -643,7 +732,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     if robot.name == "unitree_g1":
                         robot.reset()
 
-                    record_loop(
+                    run_episode_loop(
                         robot=robot,
                         events=events,
                         fps=cfg.dataset.fps,
@@ -678,7 +767,13 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 )
                 dataset.save_episode(extra_episode_metadata=extra_episode_metadata)
                 recorded_episodes += 1
+    except Exception:
+        if rtc_recording:
+            logging.exception("RTC rollout stopped because of an error")
+        raise
     finally:
+        events["rlt_phase_recording"] = False
+        events["toggle_rlt_phase"] = False
         if cfg.dataset.storage == "pkl":
             _finish_pkl_recording(
                 dataset=dataset,
@@ -701,8 +796,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     logging.exception("Dataset finalization failed; disconnecting hardware before raising")
                 if finalize_error is None:
                     logging.info(
-                        "To inspect the recorded dataset, run:\n"
-                        "  lerobot-dataset-report --dataset %s",
+                        "To inspect the recorded dataset, run:\n  lerobot-dataset-report --dataset %s",
                         dataset.repo_id,
                     )
 

@@ -23,10 +23,12 @@ import pytest
 from lerobot.configs import parser
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets.utils import build_dataset_frame
-from lerobot.inference_time_rtc.configs import InferenceTimeRTCConfig
+from lerobot.inference_time_rtc.configs import InferenceTimeRTCConfig, RTCRecoveryConfig, RTCRLTConfig
 from lerobot.robots.config import RobotConfig
 from lerobot.scripts.recording_remote_policy import RemotePolicyRecordConfig
 from lerobot.teleoperators.config import TeleoperatorConfig
+from lerobot.utils import piper_teleop
+from lerobot.utils.piper_sdk import PIPER_JOINT_ACTION_KEYS
 from lerobot.utils.recording_annotations import (
     infer_collector_policy_id,
     normalize_episode_success_label,
@@ -83,6 +85,8 @@ def config_module(monkeypatch):
         PreTrainedConfig=PreTrainedConfig,
         RemotePolicyRecordConfig=RemotePolicyRecordConfig,
         InferenceTimeRTCConfig=InferenceTimeRTCConfig,
+        RTCRecoveryConfig=RTCRecoveryConfig,
+        RTCRLTConfig=RTCRLTConfig,
         parser=parser,
         sanity_check_bimanual_piper_pair=lambda *args: None,
         normalize_episode_success_label=normalize_episode_success_label,
@@ -107,7 +111,7 @@ def cli_args():
         "--dataset.single_task=Move the card",
         "--dataset.storage=pkl",
         "--dataset.push_to_hub=false",
-        "--dataset.fps=25",
+        "--dataset.fps=30",
         "--server_address=10.61.5.1:8110",
         "--pretrained_name_or_path=/nfs/policy/checkpoints/last/pretrained_model",
         "--policy_device=cuda:1",
@@ -116,16 +120,22 @@ def cli_args():
         "--rtc.execution_horizon=20",
         "--rtc.queue_threshold=30",
         "--rtc.max_guidance_weight=10.0",
+        "--rtc.observation_image_codec=lossless_png",
     ]
 
 
 def test_rollout_cli_maps_to_exact_record_config(config_module, monkeypatch):
     cfg = draccus.parse(config_module.RTCRolloutConfig, args=cli_args())
-    assert cfg.dataset.fps == 25
+    assert cfg.dataset.fps == 30
     assert cfg.remote_policy.backend == "rtc"
     assert cfg.remote_policy.server_address == "10.61.5.1:8110"
     assert cfg.remote_policy.policy_device == "cuda:1"
     assert cfg.remote_policy.rtc.inference_delay == 16
+    assert cfg.remote_policy.rtc.observation_image_codec == "lossless_png"
+    assert cfg.remote_policy.recovery.enabled
+    assert cfg.remote_policy.recovery.prefix_steps == 6
+    disabled = draccus.parse(config_module.RTCRolloutConfig, args=[*cli_args(), "--recovery.enabled=false"])
+    assert not disabled.remote_policy.recovery.enabled
     calls = []
     monkeypatch.setattr(
         config_module, "human_inloop_record", lambda record_cfg: calls.append(record_cfg), raising=False
@@ -134,7 +144,36 @@ def test_rollout_cli_maps_to_exact_record_config(config_module, monkeypatch):
     assert len(calls) == 1
     assert type(calls[0]) is config_module.RecordConfig
     assert calls[0].remote_policy is cfg.remote_policy
-    assert calls[0].dataset.fps == 25
+    assert calls[0].dataset.fps == 30
+    assert calls[0].rlt_phase_toggle_key == "r"
+
+
+@pytest.mark.parametrize("requested_sg_window", [0, 5, 7])
+def test_rollout_cli_keeps_output_sg_for_rlt_and_keeps_png(config_module, requested_sg_window):
+    cfg = draccus.parse(
+        config_module.RTCRolloutConfig,
+        args=[
+            *cli_args(),
+            f"--action_sg_window={requested_sg_window}",
+            "--rlt.enabled=true",
+            "--rlt.checkpoint=/nfs/policy/rlt/actor.pt",
+            "--rlt.start_step=100",
+            "--rlt.end_step=250",
+        ],
+    )
+    assert cfg.remote_policy.rlt.enabled
+    assert cfg.remote_policy.rlt.checkpoint == "/nfs/policy/rlt/actor.pt"
+    assert cfg.remote_policy.rlt.start_step == 100
+    assert cfg.remote_policy.rlt.end_step == 250
+    assert cfg.remote_policy.action_sg_window == requested_sg_window
+    assert cfg.remote_policy.rtc.observation_image_codec == "lossless_png"
+
+
+def test_rollout_cli_keeps_requested_sg_when_rlt_disabled(config_module):
+    cfg = draccus.parse(config_module.RTCRolloutConfig, args=[*cli_args(), "--action_sg_window=7"])
+    assert not cfg.remote_policy.rlt.enabled
+    assert cfg.remote_policy.action_sg_window == 7
+    assert cfg.remote_policy.rtc.observation_image_codec == "lossless_png"
 
 
 @pytest.mark.parametrize("option", ["--dataset.storage=lerobot", "--dataset.push_to_hub=true"])
@@ -322,6 +361,80 @@ def test_partial_send_records_observed_value_for_omitted_channel(config_module, 
     assert logs[0][1]["recorded_action"] == {"joint.pos": 5.0}
 
 
+def test_manual_pkl_records_direct_worker_targets_without_redispatch(config_module):
+    left = {f"left_{key}": 0.6 for key in PIPER_JOINT_ACTION_KEYS}
+    right = {f"right_{key}": 0.8 for key in PIPER_JOINT_ACTION_KEYS}
+    pose = dict.fromkeys(left | right, 0.0)
+    resuming = dict.fromkeys(left, 4.3)
+    farther = dict.fromkeys(left, 11.1)
+    events = {"exit_early": False}
+
+    class Robot(FakeRobot):
+        action_features = dict.fromkeys(pose, float)
+
+        def get_observation(self):
+            return pose.copy()
+
+        def send_action(self, action):
+            pytest.fail("The recording loop must leave dispatch to the CAN worker")
+
+    class Teleop(FakeTeleop):
+        uses_firmware_leader_mode = True
+
+        def set_manual_control(self, enabled):
+            pytest.fail("The recording loop must leave the leader mode set by startup")
+
+    robot = Robot()
+    dataset = FakeDataset([False] * 6, events)
+    dataset.fps = 30
+    dataset.features = {
+        key: {"dtype": "float32", "shape": (len(pose),), "names": list(pose)}
+        for key in ("observation.state", "action", "complementary_info.policy_action")
+    }
+    clock = SimpleNamespace(now=0.0)
+    namespace = {
+        "logging": logging,
+        "time": SimpleNamespace(perf_counter=lambda: clock.now),
+        "precise_sleep": lambda duration: setattr(clock, "now", clock.now + duration),
+        "Teleoperator": Teleop,
+        "ACPInferenceConfig": config_module.ACPInferenceConfig,
+        "INTERVENTION_STATE_POLICY": 0.0,
+        "INTERVENTION_STATE_ACTIVE": 1.0,
+        "INTERVENTION_STATE_RELEASE": 2.0,
+        "build_dataset_frame": build_dataset_frame,
+        "ACTION": "action",
+        "OBS_STR": "observation",
+    }
+    load_definitions("scripts/recording_loop.py", {"record_loop"}, namespace)
+    sent = iter(({}, left, left, left | right, resuming | right, farther | right, left | right))
+
+    def unexpected_processor(pair):
+        pytest.fail("An already-applied worker target must not be processed for dispatch")
+
+    recorded_steps = namespace["record_loop"](
+        robot=robot,
+        events=events,
+        fps=30,
+        teleop_action_processor=unexpected_processor,
+        robot_action_processor=unexpected_processor,
+        robot_observation_processor=lambda observation: observation,
+        dataset=dataset,
+        teleop=Teleop(),
+        control_time_s=60,
+        single_task="Move the card",
+        piper_direct_follow=SimpleNamespace(last_action=lambda: next(sent)),
+    )
+    assert recorded_steps == 6
+    np.testing.assert_allclose(
+        [item["action"][:6] for item in dataset.frames],
+        [list(left.values())] * 3 + [list(resuming.values()), list(farther.values()), list(left.values())],
+    )
+    np.testing.assert_allclose(
+        [item["action"][6:] for item in dataset.frames], [[0] * 6] * 2 + [list(right.values())] * 4
+    )
+    assert clock.now == pytest.approx(7 / 30)
+
+
 def test_cleanup_disconnects_partial_bimanual_connections_before_draining_storage():
     calls = []
     namespace = {"logging": logging, "log_say": lambda *args, **kwargs: None}
@@ -348,16 +461,36 @@ def test_cleanup_disconnects_partial_bimanual_connections_before_draining_storag
     assert calls == ["rtc stop", "robot left", "teleop right", "finalize"]
 
 
-def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
-    config_module, monkeypatch, tmp_path
-):
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "rtc",
+        "manual_piper",
+        "manual_piper_missing_side",
+        "manual_piper_single",
+        "manual_piper_leader_moved",
+        "manual_piper_large_gap",
+        "manual_piper_feedback_lost",
+    ],
+)
+def test_record_starts_the_selected_source_before_the_follower(config_module, monkeypatch, tmp_path, mode):
     cfg = draccus.parse(config_module.RTCRolloutConfig, args=cli_args())
     cfg.dataset.num_episodes = 1
     cfg.log_file = str(tmp_path / "rollout.log")
     record_cfg = config_module.RecordConfig(
         **{item.name: getattr(cfg, item.name) for item in fields(config_module.RecordConfig)}
     )
+    manual = mode != "rtc"
+    if manual:
+        record_cfg.remote_policy.enable = False
+        record_cfg.dataset.root = tmp_path / "capture"
     calls = []
+    clock = SimpleNamespace(now=0.0)
+    prefixes = ("",) if mode == "manual_piper_single" else ("left_", "right_")
+    follower_pose = {f"{prefix}{key}": -2.0 for prefix in prefixes for key in PIPER_JOINT_ACTION_KEYS}
+    if mode == "manual_piper_large_gap":
+        follower_pose["left_joint_6.pos"] = -17.5
+    alignment_steps = []
 
     class Device:
         name = "fake_robot"
@@ -367,10 +500,63 @@ def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
 
         def __init__(self, name):
             self.label = name
+            self.uses_firmware_leader_mode = manual and name == "teleop"
+            if self.uses_firmware_leader_mode and mode != "manual_piper_single":
+                self.get_takeover_action_if_ready = self.get_bimanual_action_if_ready
 
-        def connect(self):
+        def connect(self, *, for_policy=False, preserve_leader_mode=False):
             calls.append(f"connect {self.label}")
             self.is_connected = True
+            if self.uses_firmware_leader_mode:
+                assert for_policy
+                assert preserve_leader_mode
+                calls.append("hold leader")
+
+        def set_manual_control(self, enabled):
+            assert enabled
+            calls.append("enter takeover")
+
+        def get_action_if_ready(self):
+            assert mode == "manual_piper_single"
+            return dict.fromkeys(PIPER_JOINT_ACTION_KEYS, 0.0)
+
+        def get_bimanual_action_if_ready(self):
+            if clock.now < 0.06:
+                return {f"left_{joint}": 0.0 for joint in PIPER_JOINT_ACTION_KEYS}
+            if clock.now < 0.3:
+                return None
+            if mode == "manual_piper_missing_side":
+                return {"right_joint_1.pos": 0.0}
+            moved = mode == "manual_piper_leader_moved" and clock.now >= 0.34
+            return {f"right_{joint}": 2.0 if moved else 0.0 for joint in PIPER_JOINT_ACTION_KEYS}
+
+        def set_teleop_joint_feedback(self):
+            assert self.label == "robot"
+
+        def get_teleop_joint_feedback(self):
+            assert self.label == "robot" and self.is_connected
+            if mode == "manual_piper_feedback_lost" and alignment_steps:
+                return None
+            return follower_pose.copy()
+
+        def send_teleop_alignment_target(self, action):
+            assert self.label == "robot" and self.is_connected
+            (prefix,) = (
+                p for p in prefixes if set(action) == {f"{p}{key}" for key in PIPER_JOINT_ACTION_KEYS}
+            )
+            if mode == "manual_piper_leader_moved" and alignment_steps:
+                assert action == {key: follower_pose[key] for key in action}
+                calls.append("hold follower")
+                return
+            assert all(goal == 0.0 for goal in action.values())
+            if mode == "manual_piper_large_gap" and prefix == "left_":
+                assert action["left_joint_6.pos"] - follower_pose["left_joint_6.pos"] == 17.5
+            clock.now += 0.05
+            follower_pose.update(
+                dict.fromkeys(action, -1.5) if mode == "manual_piper_leader_moved" else action
+            )
+            alignment_steps.append(prefix)
+            calls.append("align follower")
 
         def disconnect(self):
             calls.append(f"disconnect {self.label}")
@@ -395,6 +581,11 @@ def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
         root = tmp_path
         num_episodes = 0
 
+        @staticmethod
+        def create(**kwargs):
+            calls.append("create capture")
+            return Dataset()
+
         def save_episode(self, **kwargs):
             calls.append("save episode")
 
@@ -411,6 +602,13 @@ def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
         "action": FakeDataset.features["action"],
         "observation.state": FakeDataset.features["observation.state"],
     }
+    monkeypatch.setattr(
+        piper_teleop,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)
+        ),
+    )
     namespace = {
         "logging": logging,
         "Path": Path,
@@ -424,7 +622,9 @@ def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
         "combine_feature_dicts": lambda *args: features.copy(),
         "aggregate_pipeline_dataset_features": lambda **kwargs: {},
         "create_initial_features": lambda **kwargs: {},
-        "PklDataset": SimpleNamespace(create=lambda **kwargs: Dataset()),
+        "PklDataset": Dataset,
+        "PiperDirectFollow": lambda *args: nullcontext(SimpleNamespace()),
+        "start_piper_teleop": piper_teleop.start_piper_teleop,
         "sanity_check_dataset_name": lambda *args: None,
         "RemotePolicyActionClient": None,
         "infer_collector_policy_id": infer_collector_policy_id,
@@ -439,11 +639,45 @@ def test_record_prepares_rtc_before_hardware_and_pauses_before_episode_save(
     }
     load_definitions(
         "scripts/lerobot_record.py",
-        {"record", "_ensure_human_inloop_compatible_features", "_finish_pkl_recording"},
+        {
+            "record",
+            "_ensure_human_inloop_compatible_features",
+            "_finish_pkl_recording",
+        },
         namespace,
     )
+    if mode == "manual_piper_missing_side":
+        with pytest.raises(RuntimeError, match="receive a complete fresh joint snapshot from right"):
+            namespace["record"](record_cfg)
+        assert calls == ["connect teleop", "hold leader", "enter takeover", "disconnect teleop"]
+        return
+    failed_alignment = {
+        "manual_piper_leader_moved": ("leader moved during startup", ["left_"]),
+        "manual_piper_feedback_lost": ("lost live joint feedback", ["left_"]),
+    }
+    if mode in failed_alignment:
+        message, expected_steps = failed_alignment[mode]
+        with pytest.raises(RuntimeError, match=message):
+            namespace["record"](record_cfg)
+        assert "create capture" not in calls
+        assert alignment_steps == expected_steps
+        assert ("hold follower" in calls) == (mode == "manual_piper_leader_moved")
+        assert "disconnect robot" in calls
+        return
     namespace["record"](record_cfg)
-    assert calls.index("rtc start") < calls.index("connect robot")
-    assert calls.index("rtc start") < calls.index("connect teleop")
-    assert calls.index("record loop") < calls.index("rtc pause") < calls.index("save episode")
-    assert calls.index("rtc stop") < calls.index("finalize")
+    if manual:
+        assert calls[:4] == [
+            "connect teleop",
+            "hold leader",
+            "enter takeover",
+            "connect robot",
+        ]
+        assert alignment_steps == list(prefixes)
+        assert all(abs(angle) <= 1.0 for angle in follower_pose.values())
+        assert calls.index("create capture") == 4 + len(alignment_steps)
+        assert "rtc start" not in calls
+    else:
+        assert calls.index("rtc start") < calls.index("connect robot")
+        assert calls.index("rtc start") < calls.index("connect teleop")
+        assert calls.index("record loop") < calls.index("rtc pause") < calls.index("save episode")
+        assert calls.index("rtc stop") < calls.index("finalize")

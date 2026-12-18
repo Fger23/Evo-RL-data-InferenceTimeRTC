@@ -22,18 +22,24 @@ from lerobot.async_inference.helpers import map_robot_keys_to_lerobot_features
 from lerobot.transport import services_pb2, services_pb2_grpc
 from lerobot.transport.utils import grpc_channel_options, send_bytes_in_chunks
 
-from .action_buffer import RTCActionBuffer, RTCActionReservation
+from .action_buffer import RTCActionBuffer, RTCActionReservation, RTCContinuityError
 from .configs import positive_finite
 from .logging_utils import log_action_event
+from .observation_codec import check_observation_image_codec, encode_observation_images
 from .protocol import (
     CHECKPOINT_PATH_HEADER,
     CHECKPOINT_SELECTION_HEADER,
+    CURRENT_POSE_RECOVERY_HEADER,
     POLICY_TYPE_HEADER,
     PROTOCOL_VERSION,
+    RLT_HEADER,
+    RLT_OUTPUT_SG_HEADER,
+    RLT_PHASE_HEADER,
     SESSION_HEADER,
     RTCActionChunk,
     RTCObservation,
     SessionInstructions,
+    validate_rlt_stage,
 )
 
 if TYPE_CHECKING:
@@ -52,10 +58,12 @@ class _ObservationSnapshot:
     prefix: np.ndarray | None
     started: bool
     observation: dict[str, Any]
+    recovering: bool = False
+    episode_step: int | None = None
 
 
 class RTCPolicyActionClient:
-    """Nonblocking action source with explicit human takeover and restart."""
+    """Nonblocking action source with exhaustion recovery and human takeover."""
 
     def __init__(self, cfg: "RemotePolicyRecordConfig", robot: "Robot", fps: float):
         cfg.__post_init__()
@@ -73,6 +81,11 @@ class RTCPolicyActionClient:
         )
         if cfg.action_sg_window and not self.joint_columns:
             raise ValueError("action_sg_window requires joint position actions ending in .pos")
+        if cfg.recovery.enabled and (
+            not self.joint_columns
+            or any(not name.endswith(".pos") or name not in robot.observation_features for name in self.action_names)
+        ):
+            raise ValueError("RTC recording recovery requires position feedback for every commanded position")
         self.channel = grpc.insecure_channel(
             cfg.server_address, options=grpc_channel_options(enable_retries=False)
         )
@@ -88,9 +101,12 @@ class RTCPolicyActionClient:
         self._session_started = False
         self._active = False
         self._generation = 0
+        self._rlt_phase: bool | None = None
+        self._phase_refresh = False
         self._observation_sequence = 0
         self._last_request_sequence = -1
         self._latest_observation = None
+        self._pending_recovery: tuple[_ObservationSnapshot, RTCActionChunk] | None = None
         self._next_command_at = None
         self._last_reservation = None
         self._needs_setup = False
@@ -105,6 +121,8 @@ class RTCPolicyActionClient:
 
     @property
     def policy_id(self) -> str:
+        if self.cfg.rlt.enabled:
+            return f"{self.cfg.pretrained_name_or_path}::rlt={self.cfg.rlt.checkpoint}"
         return self.server_checkpoint or self.cfg.pretrained_name_or_path or self.cfg.policy_type
 
     @property
@@ -155,6 +173,15 @@ class RTCPolicyActionClient:
         ready = dict(call.initial_metadata())
         if ready.get("rtc-protocol") != PROTOCOL_VERSION:
             raise RuntimeError("RTC recording requires lerobot.inference_time_rtc.policy_server")
+        check_observation_image_codec(self.cfg.rtc.observation_image_codec, ready)
+        if self.cfg.rlt.enabled and ready.get(RLT_HEADER) != "1":
+            raise RuntimeError("Restart the updated RTC server to use direct VLA RLT")
+        if self.cfg.rlt.enabled and ready.get(RLT_PHASE_HEADER) != "1":
+            raise RuntimeError("Restart the updated RTC server to use RLT step intervals")
+        if self.cfg.rlt.enabled and self.cfg.action_sg_window and ready.get(RLT_OUTPUT_SG_HEADER) != "1":
+            raise RuntimeError("Restart the updated RTC server to use RLT with client output S-G")
+        if self.cfg.recovery.enabled and ready.get(CURRENT_POSE_RECOVERY_HEADER) != "1":
+            raise RuntimeError("RTC rollout recovery requires an RTC server with current-pose recovery support")
         if ready.get(CHECKPOINT_SELECTION_HEADER) != "1":
             raise RuntimeError("This RTC server needs --checkpoint_root to accept a client-selected model")
         if ready.get(POLICY_TYPE_HEADER) != self.cfg.policy_type:
@@ -168,6 +195,8 @@ class RTCPolicyActionClient:
             policy_device=self.cfg.policy_device,
             pretrained_name_or_path=self.cfg.pretrained_name_or_path,
             policy_type=self.cfg.policy_type,
+            rlt=self.cfg.rlt if self.cfg.rlt.enabled else None,
+            action_sg_window=self.cfg.action_sg_window,
         )
         _, call = self.stub.SendPolicyInstructions.with_call(
             services_pb2.PolicySetup(data=pickle.dumps(instructions, protocol=pickle.HIGHEST_PROTOCOL)),
@@ -209,6 +238,8 @@ class RTCPolicyActionClient:
             self.chunk_size,
             self.fps,
         )
+        if self.cfg.rlt.enabled:
+            logger.info("RLT mode: output_sg_window=%d; reference_source=raw RTC VLA", self.cfg.action_sg_window)
 
     def _restart_generation(self, *, active: bool) -> None:
         with self._condition:
@@ -216,8 +247,11 @@ class RTCPolicyActionClient:
             self._active = active
             self._needs_setup = self._needs_setup or self._session_dirty
             self._latest_observation = None
+            self._pending_recovery = None
             self._next_command_at = None
             self._last_reservation = None
+            self._rlt_phase = None
+            self._phase_refresh = False
             self._buffer = self._new_buffer()
             self._latencies.clear()
             if active:
@@ -232,6 +266,24 @@ class RTCPolicyActionClient:
         """Start a fresh timeline after the worker drains its old RPC pair."""
         self._restart_generation(active=True)
 
+    def _recovery_expired(self, snapshot: _ObservationSnapshot) -> bool:
+        return time.monotonic() - snapshot.captured_at > self.cfg.recovery.max_observation_age_s
+
+    def _resume_pending_recovery(self, now: float) -> None:
+        if self._pending_recovery is None:
+            return
+        snapshot, result = self._pending_recovery
+        self._pending_recovery = None
+        if self._recovery_expired(snapshot):
+            logger.info("RTC recovery holding: observation expired before dispatch request=%s", result.request_id)
+            return
+        if self._buffer.resume(result):
+            self._next_command_at = now
+            logger.info(
+                "RTC resumed request=%s prefix_steps=%s queue=%s generation=%s",
+                result.request_id, self.cfg.recovery.prefix_steps, self._buffer.qsize(), self._generation,
+            )
+
     def get_action(self, observation: dict, task: str | None, timestep: int) -> dict | None:
         """Submit one recorded observation and reserve at most one due action."""
         if not self._started:
@@ -241,6 +293,24 @@ class RTCPolicyActionClient:
             self._last_reservation = None
             if not self._active or self._error is not None or self._stop_event.is_set():
                 return None
+            if self.cfg.rlt.enabled:
+                phase = self.cfg.rlt.active_at(timestep)
+                if phase != self._rlt_phase:
+                    if self._rlt_phase is not None:
+                        # Keep the command queue/prefix, but consume and discard
+                        # an RPC started in the previous scheduled phase.
+                        self._generation += 1
+                        self._pending_recovery = None
+                        self._phase_refresh = True
+                    self._rlt_phase = phase
+                    logger.info(
+                        "RLT phase episode_step=%s enabled=%s interval=[%s,%s) generation=%s queue=%s",
+                        timestep, phase, self.cfg.rlt.start_step, self.cfg.rlt.end_step,
+                        self._generation, self._buffer.qsize(),
+                    )
+            self._resume_pending_recovery(captured_at)
+            # Use an observation acquired after the pause was latched.
+            recovering = self.cfg.recovery.enabled and self._buffer.motion_paused
             raw = {
                 key: value.copy() if isinstance(value, np.ndarray) else value
                 for key, value in observation.items()
@@ -258,16 +328,22 @@ class RTCPolicyActionClient:
                     reservation = self._buffer.reserve(skipped_steps=skipped, pause_on_exhaustion=True)
                     self._next_command_at += (skipped + 1) / self.fps
                 if self._buffer.motion_paused:
-                    logger.warning("RTC recording queue exhausted; holding until human takeover and release")
+                    if self.cfg.recovery.enabled:
+                        logger.warning("RTC recording queue exhausted; waiting for current-pose recovery")
+                    else:
+                        logger.warning("RTC recording queue exhausted; holding until human takeover and release")
             if self._buffer.motion_paused:
                 start_step, prefix, started = self._buffer.snapshot()
+                if recovering:
+                    prefix = None
             else:
                 start_step += skipped
                 if prefix is not None and skipped:
                     prefix = prefix[skipped:]
             self._observation_sequence += 1
             self._latest_observation = _ObservationSnapshot(
-                self._generation, self._observation_sequence, captured_at, start_step, prefix, started, raw
+                self._generation, self._observation_sequence, captured_at, start_step, prefix, started, raw,
+                recovering=recovering, episode_step=timestep,
             )
             self._last_reservation = reservation
             self._condition.notify_all()
@@ -285,6 +361,7 @@ class RTCPolicyActionClient:
             chunk_index=reservation.chunk_index,
             skipped_steps=skipped,
             requested_action=command,
+            rlt_applied=reservation.rlt_applied,
         )
         return command
 
@@ -297,11 +374,22 @@ class RTCPolicyActionClient:
         return delay
 
     def _request_chunk(self, snapshot: _ObservationSnapshot, delay: int):
+        recovery_steps = self.cfg.recovery.prefix_steps if snapshot.recovering else 0
         request = RTCObservation(
-            self._request_id, snapshot.start_step, snapshot.observation, snapshot.prefix, delay
+            self._request_id, snapshot.start_step, snapshot.observation, snapshot.prefix, delay,
+            recovery_prefix_steps=recovery_steps,
+            episode_step=snapshot.episode_step,
         )
         self._request_id += 1
+        if snapshot.recovering:
+            logger.info(
+                "RTC recovery request=%s prefix_steps=%s source=current_pose generation=%s",
+                request.request_id, recovery_steps, snapshot.generation,
+            )
         begin = time.monotonic_ns()
+        image_codec = self.cfg.rtc.observation_image_codec
+        request.observation = encode_observation_images(snapshot.observation, image_codec)
+        serialize_started = time.monotonic_ns()
         payload = pickle.dumps(request, protocol=pickle.HIGHEST_PROTOCOL)
         send_started = time.monotonic_ns()
         # Always complete this pair, even when a takeover invalidates its result.
@@ -324,6 +412,7 @@ class RTCPolicyActionClient:
         if result.request_id != request.request_id or result.start_step != snapshot.start_step:
             raise ValueError("Server returned a mismatched RTC request ID or timeline origin")
         result.validate(len(self.action_names))
+        validate_rlt_stage(result, request, self.cfg.rlt, self.cfg.rtc.execution_horizon)
         if len(result.original_actions) != self.chunk_size:
             raise ValueError("Server returned an unexpected RTC chunk size")
         elapsed = time.monotonic() - snapshot.captured_at
@@ -332,7 +421,9 @@ class RTCPolicyActionClient:
             generation=snapshot.generation,
             request_id=request.request_id,
             observation_age_ms=max(0, begin / 1e6 - snapshot.captured_at * 1000),
-            serialize_ms=(send_started - begin) / 1e6,
+            image_codec=image_codec,
+            image_encode_ms=(serialize_started - begin) / 1e6,
+            serialize_ms=(send_started - serialize_started) / 1e6,
             observation_bytes=len(payload),
             send_observations_rpc_ms=(send_finished - send_started) / 1e6,
             rpc_handoff_ms=(get_started - send_finished) / 1e6,
@@ -349,23 +440,35 @@ class RTCPolicyActionClient:
             action_names=self.action_names,
             original_actions=result.original_actions,
             processed_actions=result.processed_actions,
+            **({"rlt_applied": result.rlt_applied, "rlt_action_mask": result.rlt_action_mask,
+                "episode_step": snapshot.episode_step,
+                "rlt_reference_actions": result.rlt_reference_actions} if self.cfg.rlt.enabled else {}),
         )
         return result, elapsed
 
     def _work_available(self) -> bool:
+        if self._stop_event.is_set():
+            return True
         latest = self._latest_observation
-        return self._stop_event.is_set() or (
-            self._active
-            and self._error is None
-            and latest is not None
-            and (
-                self._needs_setup
-                or (
-                    latest.sequence > self._last_request_sequence
-                    and self._buffer.qsize() <= self.cfg.rtc.queue_threshold
-                )
-            )
-        )
+        if not self._active or self._error is not None or latest is None:
+            return False
+        if self._needs_setup:
+            return True
+        if latest.sequence <= self._last_request_sequence or self._pending_recovery is not None:
+            return False
+        if self.cfg.recovery.enabled:
+            if self._buffer.motion_paused:
+                return latest.recovering
+            if self._buffer.draining:
+                return False
+        return self._phase_refresh or self._buffer.qsize() <= self.cfg.rtc.queue_threshold
+
+    def _recovery_observation_is_valid(self, snapshot: _ObservationSnapshot) -> bool:
+        try:
+            positions = [float(snapshot.observation[name]) for name in self.action_names]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        return all(map(math.isfinite, positions)) and not self._recovery_expired(snapshot)
 
     def _inference_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -377,6 +480,7 @@ class RTCPolicyActionClient:
                 needs_setup = self._needs_setup
                 snapshot = self._latest_observation
                 self._last_request_sequence = snapshot.sequence
+                self._phase_refresh = False
                 self._session_dirty = True
             try:
                 if needs_setup:
@@ -389,22 +493,43 @@ class RTCPolicyActionClient:
                     continue
                 with self._condition:
                     delay = self.cfg.rtc.inference_delay if snapshot.prefix is None else self._delay_steps()
+                if snapshot.recovering:
+                    if not self._recovery_observation_is_valid(snapshot):
+                        logger.info("RTC recovery holding: fresh positional observation is unavailable")
+                        continue
+                    delay = self.cfg.recovery.prefix_steps
                 result, elapsed = self._request_chunk(snapshot, delay)
                 with self._condition:
                     if generation != self._generation or not self._active or self._stop_event.is_set():
                         logger.info(
-                            "Discarded RTC recording result request=%s from an earlier takeover",
+                            "Discarded RTC recording result request=%s from an earlier takeover or RLT phase",
                             result.request_id,
                         )
+                        continue
+                    if snapshot.recovering:
+                        if self._recovery_expired(snapshot):
+                            logger.info("RTC recovery holding: recovery result expired request=%s", result.request_id)
+                        else:
+                            self._pending_recovery = (snapshot, result)
                         continue
                     horizon = (
                         min(len(snapshot.prefix), self.cfg.rtc.execution_horizon)
                         if snapshot.started and snapshot.prefix is not None
                         else None
                     )
-                    real_delay = self._buffer.merge(
-                        result, prefix_horizon=horizon, allow_late_splice=self.cfg.allow_late_splice
-                    )
+                    try:
+                        real_delay = self._buffer.merge(
+                            result, prefix_horizon=horizon, allow_late_splice=self.cfg.allow_late_splice,
+                            drain_on_rejection=self.cfg.recovery.enabled,
+                        )
+                    except RTCContinuityError as exc:
+                        if not self.cfg.recovery.enabled:
+                            raise
+                        logger.warning(
+                            "RTC recording continuation discarded request=%s queue=%s; waiting for queue exhaustion: %s",
+                            result.request_id, self._buffer.qsize(), exc,
+                        )
+                        continue
                     if real_delay is not None and snapshot.started:
                         self._latencies.append(elapsed)
                     logger.info(
@@ -421,7 +546,13 @@ class RTCPolicyActionClient:
                     if self._stop_event.is_set():
                         return
                     if generation != self._generation:
-                        logger.debug("Discarded RTC error from an earlier takeover", exc_info=True)
+                        # A failed RPC pair may leave an uploaded observation
+                        # pending. Phase changes retain the buffer, so unlike a
+                        # takeover they did not already schedule a session reset.
+                        self._needs_setup = True
+                        self._phase_refresh = True
+                        logger.debug("Discarded RTC error from an earlier takeover or RLT phase; resetting session",
+                                     exc_info=True)
                         continue
                     self._error = exc
                     self._needs_setup = True

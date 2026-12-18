@@ -1,10 +1,25 @@
 """Analytical checks of the inference-time guidance, independent of robot/model."""
 
+import pytest
 import torch
 
+from lerobot.configs.types import RTCAttentionSchedule
 from lerobot.inference_time_rtc.modeling_rtc import InputGradientRTCProcessor
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
+
+
+@pytest.mark.parametrize("schedule", list(RTCAttentionSchedule))
+@pytest.mark.parametrize("start,end", [(22, 28), (22, 22)])
+def test_prefix_weights_stay_on_configured_device(schedule, start, end):
+    processor = InputGradientRTCProcessor(
+        RTCConfig(prefix_attention_schedule=schedule), prefix_weights_device="meta"
+    )
+
+    weights = processor.get_prefix_weights(start, end, 50)
+
+    assert weights.device.type == "meta"
+    assert weights.shape == (50,)
 
 
 def test_guidance_retains_denoiser_input_jacobian_under_no_grad():

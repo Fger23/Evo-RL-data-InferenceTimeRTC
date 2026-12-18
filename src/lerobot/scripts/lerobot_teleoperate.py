@@ -54,6 +54,7 @@ lerobot-teleoperate \
 import logging
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pprint import pformat
 
@@ -104,6 +105,7 @@ from lerobot.teleoperators import (  # noqa: F401
 )
 from lerobot.utils.control_utils import sanity_check_bimanual_piper_pair
 from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.piper_teleop import PiperDirectFollow, PiperTeleopHandoff, start_piper_teleop
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data, with_rerun_cleanup
@@ -166,6 +168,7 @@ def teleop_loop(
     display_data: bool = False,
     duration: float | None = None,
     display_compressed_images: bool = True,
+    piper_direct_follow: PiperDirectFollow | None = None,
 ):
     """
     This function continuously reads actions from a teleoperation device, processes them through optional
@@ -182,13 +185,21 @@ def teleop_loop(
         teleop_action_processor: An optional pipeline to process raw actions from the teleoperator.
         robot_action_processor: An optional pipeline to process actions before they are sent to the robot.
         robot_observation_processor: An optional pipeline to process raw observations from the robot.
+        piper_direct_follow: An active CAN worker that owns dispatch while this loop monitors or displays it.
     """
 
     display_len = max(len(key) for key in robot.action_features)
     start = time.perf_counter()
     last_loop_status_t = 0.0
-    should_fetch_obs = _teleop_needs_robot_observation(
-        display_data, teleop_action_processor, robot_action_processor
+    should_fetch_obs = (
+        _teleop_needs_robot_observation(display_data, teleop_action_processor, robot_action_processor)
+        if piper_direct_follow is None
+        else display_data
+    )
+    piper_handoff = (
+        PiperTeleopHandoff(robot.get_teleop_joint_feedback)
+        if piper_direct_follow is None and getattr(teleop, "uses_firmware_leader_mode", False)
+        else None
     )
 
     while True:
@@ -200,19 +211,20 @@ def teleop_loop(
         # given that it is the identity processor as default
         obs = robot.get_observation() if should_fetch_obs else {}
 
-        # Get teleop action
-        raw_action = teleop.get_action()
+        if piper_direct_follow is None:
+            raw_action = teleop.get_action() if piper_handoff is None else teleop.get_action_if_ready()
+            robot_action_to_send = teleop_action = None
+            if raw_action is not None:
+                teleop_action = teleop_action_processor((raw_action, obs))
+                robot_action_to_send = robot_action_processor((teleop_action, obs))
+            if piper_handoff is not None:
+                robot_action_to_send = piper_handoff.prepare(robot_action_to_send)
+            if robot_action_to_send is not None:
+                robot.send_action(robot_action_to_send)
+        else:
+            teleop_action = robot_action_to_send = piper_direct_follow.last_action() or None
 
-        # Process teleop action through pipeline
-        teleop_action = teleop_action_processor((raw_action, obs))
-
-        # Process action for robot through pipeline
-        robot_action_to_send = robot_action_processor((teleop_action, obs))
-
-        # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-        _ = robot.send_action(robot_action_to_send)
-
-        if display_data:
+        if display_data and robot_action_to_send is not None:
             # Process robot observation through pipeline
             obs_transition = robot_observation_processor(obs)
 
@@ -235,9 +247,10 @@ def teleop_loop(
         loop_s = time.perf_counter() - loop_start
         now = time.monotonic()
         if now - last_loop_status_t >= LOOP_STATUS_INTERVAL_S:
-            print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
-            if sys.stdout.isatty():
-                move_cursor_up(1)
+            if piper_direct_follow is None:
+                print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
+                if sys.stdout.isatty():
+                    move_cursor_up(1)
             last_loop_status_t = now
 
         if duration is not None and time.perf_counter() - start >= duration:
@@ -260,32 +273,44 @@ def teleoperate(cfg: TeleoperateConfig):
 
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
+    direct_piper = cfg.robot.type == "bi_piper_follower" and cfg.teleop.type == "bi_piper_leader"
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
     should_fetch_obs = _teleop_needs_robot_observation(
         cfg.display_data, teleop_action_processor, robot_action_processor
     )
     _configure_robot_for_lightweight_teleop(robot, should_fetch_obs)
-
-    teleop.connect()
-    robot.connect()
+    if not direct_piper and getattr(teleop, "uses_firmware_leader_mode", False):
+        robot.set_teleop_joint_feedback()
 
     try:
-        teleop_loop(
-            teleop=teleop,
-            robot=robot,
-            fps=cfg.fps,
-            display_data=cfg.display_data,
-            duration=cfg.teleop_time_s,
-            teleop_action_processor=teleop_action_processor,
-            robot_action_processor=robot_action_processor,
-            robot_observation_processor=robot_observation_processor,
-            display_compressed_images=display_compressed_images,
-        )
+        if direct_piper:
+            start_piper_teleop(teleop, robot)
+        else:
+            teleop.connect()
+            robot.connect()
+        follow_context = PiperDirectFollow(teleop, robot, {}) if direct_piper else nullcontext()
+        with follow_context as direct_follow:
+            teleop_loop(
+                teleop=teleop,
+                robot=robot,
+                fps=cfg.fps,
+                display_data=cfg.display_data,
+                duration=cfg.teleop_time_s,
+                teleop_action_processor=teleop_action_processor,
+                robot_action_processor=robot_action_processor,
+                robot_observation_processor=robot_observation_processor,
+                display_compressed_images=display_compressed_images,
+                piper_direct_follow=direct_follow,
+            )
     except KeyboardInterrupt:
         pass
     finally:
-        teleop.disconnect()
-        robot.disconnect()
+        try:
+            if robot.is_connected:
+                robot.disconnect()
+        finally:
+            if teleop.is_connected:
+                teleop.disconnect()
 
 
 def main():
