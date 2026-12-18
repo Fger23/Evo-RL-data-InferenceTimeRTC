@@ -133,16 +133,41 @@ class RTCRecoveryConfig:
 
 @dataclass
 class RTCRLTConfig:
-    """Optional Evo-RLT head, restricted to an episode step interval [start,end)."""
+    """Optional Evo-RLT head with a step interval or measured end-effector pose gate."""
 
     enabled: bool = False
     checkpoint: str | None = None
     start_step: int | None = None
     end_step: int | None = None
+    mode: str = "step"
+    pose_arm: str = "single"
+    pose_model: str | None = None
+    pose_target_deg: list[float] | None = None
+    pose_enter_mm: float | None = None
+    pose_exit_mm: float | None = None
+    pose_enter_deg: float | None = None
+    pose_exit_deg: float | None = None
+    pose_confirm_frames: int = 2
 
     def __post_init__(self):
         if self.enabled and (not self.checkpoint or not self.checkpoint.strip()):
             raise ValueError("rlt.enabled=true requires rlt.checkpoint on the RTC server")
+        if self.mode not in ("step", "pose"):
+            raise ValueError("rlt.mode must be 'step' or 'pose'")
+        if self.mode == "pose":
+            if self.start_step is not None or self.end_step is not None:
+                raise ValueError("rlt.mode=pose cannot be combined with start_step or end_step")
+            if self.enabled:
+                from .pose_gate import validate_pose_config
+
+                validate_pose_config(self)
+            return
+        pose_options = (
+            self.pose_model, self.pose_target_deg, self.pose_enter_mm, self.pose_exit_mm,
+            self.pose_enter_deg, self.pose_exit_deg,
+        )
+        if any(v is not None for v in pose_options) or self.pose_arm != "single" or self.pose_confirm_frames != 2:
+            raise ValueError("RLT pose parameters require rlt.mode=pose")
         for name in ("start_step", "end_step"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):

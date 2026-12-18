@@ -256,6 +256,16 @@ class PiperFollower(Robot):
     def _wait_enable(self, timeout_s: float) -> bool:
         return wait_enable_piper(self.arm, timeout_s)
 
+    def position_hold_action(self, observation: RobotObservation) -> RobotAction:
+        """Express measured positions in the command coordinates used by send_action."""
+        return self._joint_positions_to_action({key: float(observation[key]) for key in self.action_features})
+
+    @check_if_not_connected
+    def get_joint_observation(self) -> RobotObservation:
+        """Read raw joint angles in degrees without waiting for images or the gripper."""
+        state = self.arm.GetArmJointMsgs().joint_state
+        return {f"{key}.pos": milli_to_unit(getattr(state, key)) for key in PIPER_JOINT_NAMES}
+
     def _read_raw_observation(self) -> RobotObservation:
         joint_msg = self.arm.GetArmJointMsgs()
         joint_state = getattr(joint_msg, "joint_state", None)

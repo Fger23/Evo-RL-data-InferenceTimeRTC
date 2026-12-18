@@ -105,3 +105,14 @@ def test_protocol_rejects_row_mask_that_disagrees_with_chunk_marker():
     chunk = RTCActionChunk(0, 0, actions, actions, rlt_applied=False, rlt_action_mask=np.ones(5, dtype=bool))
     with pytest.raises(ValueError, match="marker"):
         chunk.validate(2)
+
+
+@pytest.mark.parametrize("extra", [
+    {"mode": "unknown"},
+    {"mode": "step", "pose_enter_mm": 2.0},
+    {"mode": "pose", "start_step": 0},
+    {"mode": "pose", "end_step": 100},
+])
+def test_rlt_mode_is_unambiguous(extra):
+    with pytest.raises(ValueError, match="mode"):
+        RTCRLTConfig(enabled=True, checkpoint="dummy", **extra)

@@ -76,6 +76,17 @@ class RTCActionBuffer:
                 prefix = self.original[self.step - self.origin :].copy()
             return self.step, prefix, self.started
 
+    def discard_phase(self) -> None:
+        """Drop queued targets and prefixes, preserving the clock and any exhaustion pause."""
+        with self.lock:
+            self.original = self.processed = self._rlt_action_mask = None
+            self.applied_sg_window = 0
+            self.last_splice = None
+            self._chunk_offset = 0
+            self.origin = self.step
+            self.started = False
+            self._draining = False
+
     def merge(
         self,
         chunk: RTCActionChunk,

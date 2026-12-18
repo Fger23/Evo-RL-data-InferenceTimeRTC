@@ -158,6 +158,21 @@ class BiPiperFollower(Robot):
         self.left_arm.setup_motors()
         self.right_arm.setup_motors()
 
+    def position_hold_action(self, observation: RobotObservation) -> RobotAction:
+        target = {}
+        for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
+            measured = {key: observation[f"{side}_{key}"] for key in arm.action_features}
+            target.update({f"{side}_{key}": value for key, value in arm.position_hold_action(measured).items()})
+        return target
+
+    @check_if_not_connected
+    def get_joint_observation(self) -> RobotObservation:
+        return {
+            f"{side}_{key}": value
+            for side, arm in (("left", self.left_arm), ("right", self.right_arm))
+            for key, value in arm.get_joint_observation().items()
+        }
+
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         obs_dict: RobotObservation = {}

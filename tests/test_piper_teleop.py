@@ -271,6 +271,46 @@ def test_piper_leader_follower_teleop_roundtrip(monkeypatch, teleop_cfg, robot_c
         robot.disconnect()
 
 
+def test_joint_feedback_and_position_hold_use_inverse_calibration(monkeypatch, tmp_path):
+    patch_fake_sdk(monkeypatch)
+    robot = PiperFollower(PiperFollowerConfig(port="unused", calibration_dir=tmp_path))
+    robot.calibration = make_identity_calibration()
+    robot.calibration["joint_1.pos"].homing_offset = 2000
+    robot.calibration["joint_1.pos"].drive_mode = 1
+    robot.connect(calibrate=False)
+    try:
+        obs = robot.get_observation()
+        hold = robot.position_hold_action(obs)
+        assert hold["joint_1.pos"] == -9 and obs["joint_1.pos"] == 11
+        assert robot.send_action(hold) == obs
+        monkeypatch.setattr(robot.arm, "GetArmGripperMsgs", lambda: pytest.fail("unexpected gripper read"))
+        assert robot.get_joint_observation() == {k: v for k, v in obs.items() if k != "gripper.pos"}
+    finally:
+        robot.disconnect()
+
+
+def test_bimanual_pose_feedback_and_hold_keep_arm_prefixes(monkeypatch, tmp_path):
+    patch_fake_sdk(monkeypatch)
+    robot = BiPiperFollower(
+        BiPiperFollowerConfig(
+            left_arm_config=PiperFollowerConfigBase(port="unused1"),
+            right_arm_config=PiperFollowerConfigBase(port="unused2"),
+            calibration_dir=tmp_path,
+        )
+    )
+    robot.left_arm.calibration = make_identity_calibration()
+    robot.right_arm.calibration = make_identity_calibration()
+    robot.connect(calibrate=False)
+    try:
+        robot.right_arm.arm._joint_state.joint_state.joint_1 = -21000
+        obs = robot.get_observation()
+        assert obs["right_joint_1.pos"] == -21 and obs["left_joint_1.pos"] == 11
+        assert robot.position_hold_action(obs) == obs
+        assert robot.get_joint_observation() == {k: v for k, v in obs.items() if not k.endswith("gripper.pos")}
+    finally:
+        robot.disconnect()
+
+
 def test_piper_requires_calibration(monkeypatch):
     patch_fake_sdk(monkeypatch)
 

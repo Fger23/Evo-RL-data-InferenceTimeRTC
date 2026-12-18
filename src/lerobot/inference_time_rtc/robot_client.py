@@ -32,6 +32,7 @@ from .action_buffer import RTCActionBuffer, RTCActionReservation, RTCContinuityE
 from .configs import RTCClientConfig
 from .logging_utils import configure_logging, log_action_event, log_actions_to_file
 from .observation_codec import check_observation_image_codec, encode_observation_images
+from .pose_gate import make_pose_gate
 from .protocol import (
     CHECKPOINT_PATH_HEADER,
     CHECKPOINT_SELECTION_HEADER,
@@ -41,6 +42,7 @@ from .protocol import (
     RLT_HEADER,
     RLT_OUTPUT_SG_HEADER,
     RLT_PHASE_HEADER,
+    RLT_POSE_HEADER,
     SESSION_HEADER,
     RTCActionChunk,
     RTCObservation,
@@ -63,6 +65,9 @@ class RTCRobotClient:
         config.__post_init__()
         self.config = config
         self.robot = robot if robot is not None else make_robot_from_config(config.robot)
+        self._pose_gate = make_pose_gate(config.rlt, self.robot)
+        if self._pose_gate is not None and not callable(getattr(self.robot, "get_joint_observation", None)):
+            raise ValueError("RLT pose mode needs camera-free get_joint_observation() feedback")
         self._action_names = tuple(self.robot.action_features)
         self._dispatch_lock = threading.Lock()
         self._pending_recovery: _RecoveryCandidate | None = None
@@ -84,7 +89,9 @@ class RTCRobotClient:
         self.buffer = RTCActionBuffer(sg_window=config.action_sg_window, joint_columns=tuple(self._joint_columns))
         self.stop_event = threading.Event()
         self.refill_event = threading.Event()
-        self.refill_event.set()
+        # Pose mode waits for the first control sample before issuing an RPC.
+        if self._pose_gate is None:
+            self.refill_event.set()
         self.worker = None
         self.error = None
         self.connected = False
@@ -113,7 +120,9 @@ class RTCRobotClient:
         check_observation_image_codec(self.config.rtc.observation_image_codec, ready)
         if self.config.rlt.enabled and ready.get(RLT_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use direct VLA RLT")
-        if self.config.rlt.enabled and ready.get(RLT_PHASE_HEADER) != "1":
+        if self._pose_gate is not None and ready.get(RLT_POSE_HEADER) != "1":
+            raise RuntimeError("Restart the updated RTC server to use RLT pose gating")
+        if self.config.rlt.enabled and self.config.rlt.mode == "step" and ready.get(RLT_PHASE_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use RLT step intervals")
         if self.config.rlt.enabled and self.config.action_sg_window and ready.get(RLT_OUTPUT_SG_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use RLT with client output S-G")
@@ -262,24 +271,37 @@ class RTCRobotClient:
             original_actions=result.original_actions,
             processed_actions=result.processed_actions,
             **({"rlt_applied": result.rlt_applied, "rlt_action_mask": result.rlt_action_mask,
-                "episode_step": request.episode_step,
+                "episode_step": request.episode_step, "rlt_pose_active": request.rlt_pose_active,
                 "rlt_reference_actions": result.rlt_reference_actions} if self.config.rlt.enabled else {}),
         )
         return result, elapsed
 
-    def _update_rlt_phase(self, step: int):
-        """Called under dispatch_lock; retain queued actions for RTC continuity."""
+    def _update_rlt_phase(self, step: int, observation: dict | None = None):
+        """Serialize the gate, the action queue and the RPC epoch under dispatch_lock."""
         if not self.config.rlt.enabled:
             return
-        phase = self.config.rlt.active_at(step)
-        if phase != self._rlt_phase:
-            self._rlt_epoch += 1
-            self._rlt_phase = phase
-            self._phase_refresh = True
-            self.refill_event.set()
-            logger.info("RLT phase episode_step=%s enabled=%s interval=[%s,%s) epoch=%s queue=%s",
-                        step, phase, self.config.rlt.start_step, self.config.rlt.end_step,
-                        self._rlt_epoch, self.buffer.qsize())
+        gate = self._pose_gate
+        phase = gate.update(observation) if gate is not None else self.config.rlt.active_at(step)
+        if phase == self._rlt_phase:
+            return
+        if gate is not None and self._rlt_phase is not None:
+            self.buffer.discard_phase()
+            self._pending_recovery = None
+        self._rlt_epoch += 1
+        self._rlt_phase = phase
+        self._phase_refresh = True
+        self.refill_event.set()
+        if gate is not None:
+            logger.info(
+                "RLT pose episode_step=%s enabled=%s distance_mm=%.3f angle_deg=%.3f epoch=%s",
+                step, phase, gate.distance_mm, gate.angle_deg, self._rlt_epoch,
+            )
+        else:
+            logger.info(
+                "RLT phase episode_step=%s enabled=%s interval=[%s,%s) epoch=%s queue=%s",
+                step, phase, self.config.rlt.start_step, self.config.rlt.end_step,
+                self._rlt_epoch, self.buffer.qsize(),
+            )
 
     def request_chunk(self):
         if self.buffer.draining:
@@ -287,16 +309,23 @@ class RTCRobotClient:
         # Capture the origin before acquisition so latency includes sensing and both RPCs.
         with self._dispatch_lock:
             start_step, prefix, started = self.buffer.snapshot()
-            self._update_rlt_phase(start_step)
+            if self._pose_gate is None:
+                self._update_rlt_phase(start_step)
+            elif self._rlt_phase is None:
+                return
+            pose_active = self._rlt_phase if self._pose_gate is not None else None
             phase_epoch = self._rlt_epoch
             self._phase_refresh = False
         if self.config.recovery.enabled and started and prefix is None:
             self.stop_event.wait(1.0 / self.config.fps)
             return
         observation, begin, observation_ready = self._capture_observation()
+        if self._pose_gate is not None and phase_epoch != self._rlt_epoch:
+            return
         delay = self.config.rtc.inference_delay if prefix is None else self._delay_steps()
         request = RTCObservation(
-            self.request_id, start_step, observation, prefix, delay, episode_step=start_step
+            self.request_id, start_step, observation, prefix, delay, episode_step=start_step,
+            rlt_pose_active=pose_active,
         )
         result, elapsed = self._exchange_chunk(request, begin, observation_ready)
         if self.stop_event.is_set():
@@ -405,10 +434,11 @@ class RTCRobotClient:
             if self._pending_recovery is not None or start_step is None:
                 return
             source_request_id = self.buffer.last_request_id
+            pose_active = self._rlt_phase if self._pose_gate is not None else None
             phase_epoch = self._rlt_epoch
 
         observation, begin, observation_ready = self._capture_observation()
-        if self.stop_event.is_set():
+        if self.stop_event.is_set() or (self._pose_gate is not None and phase_epoch != self._rlt_epoch):
             return
 
         steps = self.config.recovery.prefix_steps
@@ -416,7 +446,7 @@ class RTCRobotClient:
         # recovery prefix, including when the configured attention schedule is ZEROS.
         request = RTCObservation(
             self.request_id, start_step, observation, None, steps, recovery_prefix_steps=steps,
-            episode_step=start_step,
+            episode_step=start_step, rlt_pose_active=pose_active,
         )
         logger.info(
             "RTC recovery request=%s source_request=%s prefix_steps=%s source=current_pose",
@@ -449,6 +479,8 @@ class RTCRobotClient:
                 self.refill_event.clear()
                 if self.stop_event.is_set():
                     break
+                if self._pose_gate is not None and self._rlt_phase is None:
+                    continue
                 if self.config.recovery.enabled and self.buffer.motion_paused:
                     self._request_recovery()
                     self.stop_event.wait(max(0.1, 1.0 / self.config.fps))
@@ -498,15 +530,18 @@ class RTCRobotClient:
                 break
             if self.stop_event.wait(max(0, deadline - time.monotonic())):
                 break
+            joints = self.robot.get_joint_observation() if self._pose_gate is not None else None
             with self._dispatch_lock:
+                if self._pose_gate is not None:
+                    self._update_rlt_phase(self.buffer.step, joints)
                 if self._commit_recovery():
                     deadline = time.monotonic()
                     waiting_for_recovery = False
                     skipped = 0
                 else:
                     skipped = max(0, math.floor((time.monotonic() - deadline) / interval))
-                step, _, _ = self.buffer.snapshot()
-                self._update_rlt_phase(step + skipped)
+                if self._pose_gate is None:
+                    self._update_rlt_phase(self.buffer.step + skipped)
                 reservation = self.buffer.reserve(skipped_steps=skipped, pause_on_exhaustion=True)
                 if reservation is not None:
                     self._dispatch(reservation, skipped)

@@ -503,6 +503,9 @@ def record_loop(
                     )
                     teleop_fallback_warned = True
         elif rtc_waiting:
+            if getattr(remote_policy_client, "refresh_hold_target", False):
+                # On a pose transition latch feedback once, never replay an old actor target.
+                last_rtc_target = robot.position_hold_action(obs)
             # Keep the current target while the RPC worker runs. The keyboard
             # and teleoperator remain responsive throughout bootstrap and stalls.
             action_values = (

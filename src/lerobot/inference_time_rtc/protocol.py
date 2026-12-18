@@ -21,6 +21,7 @@ OBSERVATION_PNG_HEADER = "rtc-observation-lossless-png"
 CURRENT_POSE_RECOVERY_HEADER = "rtc-current-pose-recovery"
 RLT_HEADER = "rtc-rlt-direct-vla"
 RLT_PHASE_HEADER = "rtc-rlt-step-interval"
+RLT_POSE_HEADER = "rtc-rlt-pose-gate"
 RLT_OUTPUT_SG_HEADER = "rtc-rlt-output-sg"
 
 
@@ -49,6 +50,8 @@ class RTCObservation:
     recovery_prefix_steps: int = 0
     # Recording frame index (not the buffer clock that resets on takeover).
     episode_step: int | None = None
+    # The client owns hysteresis. This snapshot is fixed for one RPC, including recovery.
+    rlt_pose_active: bool | None = None
 
 
 @dataclass
@@ -94,34 +97,54 @@ class RTCActionChunk:
                 raise ValueError("RLT reference must be a finite physical action chunk matching its output")
 
 
-def rlt_row_mask(config: RTCRLTConfig, request: RTCObservation, count: int, horizon: int) -> np.ndarray:
-    """Enter by observation step, then restrict rows to the active interval.
-
-    Match the training cache: an observation outside the marked phase has no
-    actor rows, even if its predicted chunk extends into a future phase.
-    """
+def rlt_request_active(config: RTCRLTConfig | None, request: RTCObservation) -> bool:
+    """Validate the observation against its session before queuing or using it."""
+    active = getattr(request, "rlt_pose_active", None)
+    if config is None or not config.enabled:
+        if active is not None:
+            raise ValueError("rlt_pose_active requires an enabled pose-mode RLT session")
+        return False
     step = request.episode_step
     if type(step) is not int or step < 0:
         raise ValueError("Scheduled RLT requires a non-negative episode_step")
-    if not config.active_at(step):
+    mode = getattr(config, "mode", "step")
+    if mode == "pose":
+        if type(active) is not bool:
+            raise ValueError("Pose-mode RLT requires a boolean rlt_pose_active on every observation")
+        return active
+    if mode != "step":
+        raise ValueError("Unsupported RLT mode")
+    if active is not None:
+        raise ValueError("Step-mode RLT does not accept rlt_pose_active")
+    return config.active_at(step)
+
+
+def rlt_row_mask(config: RTCRLTConfig, request: RTCObservation, count: int, horizon: int) -> np.ndarray:
+    """Protect the RTC prefix and use only the gate captured for this observation.
+
+    An inactive observation cannot activate a future row. Step mode also has a
+    known end boundary. In pose mode the client invalidates old chunks on exit.
+    """
+    if not rlt_request_active(config, request):
         return np.zeros(count, dtype=np.bool_)
     rows = np.arange(count)
     protected = request.recovery_prefix_steps
     if not protected and request.prev_chunk_left_over is not None:
         protected = min(len(request.prev_chunk_left_over), horizon)
-    return (
-        (step + rows >= config.start_step)
-        & (step + rows < config.end_step)
-        & (rows >= protected)
-    )
+    mask = rows >= protected
+    if getattr(config, "mode", "step") == "step":
+        mask &= rows < config.end_step - request.episode_step
+    return mask
 
 
 def validate_rlt_stage(result: RTCActionChunk, request: RTCObservation, config: RTCRLTConfig, horizon: int):
     if not config.enabled:
+        rlt_request_active(config, request)
         if result.rlt_applied:
             raise ValueError("Server applied RLT to a session without RLT")
         return
     expected = rlt_row_mask(config, request, len(result.original_actions), horizon)
     actual = result.rlt_action_mask
     if actual is None or not np.array_equal(actual, expected) or result.rlt_applied != bool(expected.any()):
-        raise ValueError("Server did not honor the requested RLT step interval or protected prefix")
+        gate = "pose gate" if getattr(config, "mode", "step") == "pose" else "step interval"
+        raise ValueError(f"Server did not honor the requested RLT {gate} or protected prefix")

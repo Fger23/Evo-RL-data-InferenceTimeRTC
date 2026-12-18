@@ -186,16 +186,22 @@ def predict_chunk(service, request, instructions, *, warmup=False):
         raise RuntimeError("RLT was requested without a validated trained checkpoint")
     count = instructions.actions_per_chunk or service.chunk_size
     mask = rlt_row_mask(instructions.rlt, request, count, instructions.rtc.execution_horizon)
-    if warmup:
+    if warmup and getattr(instructions.rlt, "mode", "step") == "step":
         # Exercise the actor/feature graph even when the selected interval is
         # shorter than the continuation prefix. These synthetic actions never leave warmup.
         mask = np.arange(count) >= protected_steps(request, instructions)
+    gate = (
+        f"mode=pose rlt_pose_active={request.rlt_pose_active}"
+        if getattr(instructions.rlt, "mode", "step") == "pose"
+        else f"mode=step interval=[{instructions.rlt.start_step},{instructions.rlt.end_step})"
+    )
     if not mask.any():
         result = service._predict_vla(request, instructions)
         result.rlt_action_mask = mask
-        logger.info("RLT bypass request=%s episode_step=%s interval=[%s,%s)",
-                    request.request_id, request.episode_step,
-                    instructions.rlt.start_step, instructions.rlt.end_step)
+        logger.info(
+            "RLT bypass request=%s episode_step=%s actor_rows=0 %s",
+            request.request_id, request.episode_step, gate,
+        )
         return result
     started = time.perf_counter()
     reference, physical, tokens, proprio = prepare_reference(service, request, instructions)
@@ -224,13 +230,13 @@ def predict_chunk(service, request, instructions, *, warmup=False):
     result.validate(service.action_dim)
     logger.info(
         "RLT request=%s protected_steps=%d sg_window=%d total_pipeline_ms=%.2f max_physical_delta=%.4f "
-        "episode_step=%s actor_rows=%d interval=[%s,%s)",
+        "episode_step=%s actor_rows=%d %s warmup=%s",
         request.request_id,
         protected,
         instructions.action_sg_window,
         (time.perf_counter() - started) * 1000,
         np.abs(processed - physical).max(),
-        request.episode_step, int(mask.sum()), instructions.rlt.start_step, instructions.rlt.end_step,
+        request.episode_step, int(mask.sum()), gate, warmup,
     )
     return result
 
@@ -243,6 +249,7 @@ def warmup_head(service, instructions, *, is_active):
         channels, height, width = feature.shape
         observation[key.removeprefix(f"{OBS_IMAGES}.")] = np.zeros((height, width, channels), np.uint8)
     observation["task"] = service.config.warmup_task
+    pose_mode = getattr(instructions.rlt, "mode", "step") == "pose"
     first = None
     for prefix_count in (0, instructions.rtc.queue_threshold):
         prefix = None if not prefix_count else first.original_actions[-prefix_count:]
@@ -251,7 +258,8 @@ def warmup_head(service, instructions, *, is_active):
                 raise TimeoutError("RLT feature warmup cancelled")
             request = RTCObservation(
                 index, 0, observation, prefix, instructions.rtc.inference_delay,
-                episode_step=instructions.rlt.start_step,
+                episode_step=0 if pose_mode else instructions.rlt.start_step,
+                rlt_pose_active=True if pose_mode else None,
             )
             result = predict_chunk(service, request, instructions, warmup=True)
             if first is None:

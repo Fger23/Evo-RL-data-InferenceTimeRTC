@@ -26,6 +26,7 @@ from .action_buffer import RTCActionBuffer, RTCActionReservation, RTCContinuityE
 from .configs import positive_finite
 from .logging_utils import log_action_event
 from .observation_codec import check_observation_image_codec, encode_observation_images
+from .pose_gate import make_pose_gate
 from .protocol import (
     CHECKPOINT_PATH_HEADER,
     CHECKPOINT_SELECTION_HEADER,
@@ -35,6 +36,7 @@ from .protocol import (
     RLT_HEADER,
     RLT_OUTPUT_SG_HEADER,
     RLT_PHASE_HEADER,
+    RLT_POSE_HEADER,
     SESSION_HEADER,
     RTCActionChunk,
     RTCObservation,
@@ -60,6 +62,7 @@ class _ObservationSnapshot:
     observation: dict[str, Any]
     recovering: bool = False
     episode_step: int | None = None
+    rlt_pose_active: bool | None = None
 
 
 class RTCPolicyActionClient:
@@ -73,7 +76,8 @@ class RTCPolicyActionClient:
         self.cfg = cfg
         self.robot = robot
         self.fps = fps
-        self.action_names = tuple(robot.action_features)
+        self._pose_gate = make_pose_gate(cfg.rlt, self.robot)
+        self.action_names = tuple(self.robot.action_features)
         self.joint_columns = tuple(
             index
             for index, name in enumerate(self.action_names)
@@ -102,6 +106,7 @@ class RTCPolicyActionClient:
         self._active = False
         self._generation = 0
         self._rlt_phase: bool | None = None
+        self.refresh_hold_target = False
         self._phase_refresh = False
         self._observation_sequence = 0
         self._last_request_sequence = -1
@@ -176,7 +181,9 @@ class RTCPolicyActionClient:
         check_observation_image_codec(self.cfg.rtc.observation_image_codec, ready)
         if self.cfg.rlt.enabled and ready.get(RLT_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use direct VLA RLT")
-        if self.cfg.rlt.enabled and ready.get(RLT_PHASE_HEADER) != "1":
+        if self._pose_gate is not None and ready.get(RLT_POSE_HEADER) != "1":
+            raise RuntimeError("Restart the updated RTC server to use RLT pose gating")
+        if self.cfg.rlt.enabled and self.cfg.rlt.mode == "step" and ready.get(RLT_PHASE_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use RLT step intervals")
         if self.cfg.rlt.enabled and self.cfg.action_sg_window and ready.get(RLT_OUTPUT_SG_HEADER) != "1":
             raise RuntimeError("Restart the updated RTC server to use RLT with client output S-G")
@@ -251,6 +258,9 @@ class RTCPolicyActionClient:
             self._next_command_at = None
             self._last_reservation = None
             self._rlt_phase = None
+            self.refresh_hold_target = False
+            if self._pose_gate is not None:
+                self._pose_gate.reset()
             self._phase_refresh = False
             self._buffer = self._new_buffer()
             self._latencies.clear()
@@ -284,6 +294,35 @@ class RTCPolicyActionClient:
                 result.request_id, self.cfg.recovery.prefix_steps, self._buffer.qsize(), self._generation,
             )
 
+    def _update_rlt_phase(self, observation: dict, timestep: int) -> None:
+        """Run under the condition lock, before promoting a recovery or reserving an action."""
+        gate = self._pose_gate
+        phase = gate.update(observation) if gate is not None else self.cfg.rlt.active_at(timestep)
+        if phase == self._rlt_phase:
+            return
+        if self._rlt_phase is not None:
+            self._generation += 1
+            self._pending_recovery = None
+            self._phase_refresh = True
+            # Scheduled steps keep the RTC prefix. A pose change invalidates
+            # every old target, including rows mixed by the output filter.
+            if gate is not None:
+                self._buffer.discard_phase()
+                self._next_command_at = None
+        self._rlt_phase = phase
+        if gate is not None:
+            self.refresh_hold_target = True
+            logger.info(
+                "RLT pose episode_step=%s enabled=%s distance_mm=%.3f angle_deg=%.3f generation=%s",
+                timestep, phase, gate.distance_mm, gate.angle_deg, self._generation,
+            )
+        else:
+            logger.info(
+                "RLT phase episode_step=%s enabled=%s interval=[%s,%s) generation=%s queue=%s",
+                timestep, phase, self.cfg.rlt.start_step, self.cfg.rlt.end_step,
+                self._generation, self._buffer.qsize(),
+            )
+
     def get_action(self, observation: dict, task: str | None, timestep: int) -> dict | None:
         """Submit one recorded observation and reserve at most one due action."""
         if not self._started:
@@ -293,21 +332,9 @@ class RTCPolicyActionClient:
             self._last_reservation = None
             if not self._active or self._error is not None or self._stop_event.is_set():
                 return None
+            self.refresh_hold_target = False
             if self.cfg.rlt.enabled:
-                phase = self.cfg.rlt.active_at(timestep)
-                if phase != self._rlt_phase:
-                    if self._rlt_phase is not None:
-                        # Keep the command queue/prefix, but consume and discard
-                        # an RPC started in the previous scheduled phase.
-                        self._generation += 1
-                        self._pending_recovery = None
-                        self._phase_refresh = True
-                    self._rlt_phase = phase
-                    logger.info(
-                        "RLT phase episode_step=%s enabled=%s interval=[%s,%s) generation=%s queue=%s",
-                        timestep, phase, self.cfg.rlt.start_step, self.cfg.rlt.end_step,
-                        self._generation, self._buffer.qsize(),
-                    )
+                self._update_rlt_phase(observation, timestep)
             self._resume_pending_recovery(captured_at)
             # Use an observation acquired after the pause was latched.
             recovering = self.cfg.recovery.enabled and self._buffer.motion_paused
@@ -344,6 +371,7 @@ class RTCPolicyActionClient:
             self._latest_observation = _ObservationSnapshot(
                 self._generation, self._observation_sequence, captured_at, start_step, prefix, started, raw,
                 recovering=recovering, episode_step=timestep,
+                rlt_pose_active=self._rlt_phase if self._pose_gate is not None else None,
             )
             self._last_reservation = reservation
             self._condition.notify_all()
@@ -378,7 +406,7 @@ class RTCPolicyActionClient:
         request = RTCObservation(
             self._request_id, snapshot.start_step, snapshot.observation, snapshot.prefix, delay,
             recovery_prefix_steps=recovery_steps,
-            episode_step=snapshot.episode_step,
+            episode_step=snapshot.episode_step, rlt_pose_active=snapshot.rlt_pose_active,
         )
         self._request_id += 1
         if snapshot.recovering:
@@ -441,7 +469,7 @@ class RTCPolicyActionClient:
             original_actions=result.original_actions,
             processed_actions=result.processed_actions,
             **({"rlt_applied": result.rlt_applied, "rlt_action_mask": result.rlt_action_mask,
-                "episode_step": snapshot.episode_step,
+                "episode_step": snapshot.episode_step, "rlt_pose_active": snapshot.rlt_pose_active,
                 "rlt_reference_actions": result.rlt_reference_actions} if self.cfg.rlt.enabled else {}),
         )
         return result, elapsed
@@ -547,7 +575,7 @@ class RTCPolicyActionClient:
                         return
                     if generation != self._generation:
                         # A failed RPC pair may leave an uploaded observation
-                        # pending. Phase changes retain the buffer, so unlike a
+                        # pending. Phase changes only invalidate results, so unlike a
                         # takeover they did not already schedule a session reset.
                         self._needs_setup = True
                         self._phase_refresh = True

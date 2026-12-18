@@ -169,6 +169,24 @@ def test_rollout_cli_keeps_output_sg_for_rlt_and_keeps_png(config_module, reques
     assert cfg.remote_policy.rtc.observation_image_codec == "lossless_png"
 
 
+def test_rollout_pose_cli_reaches_remote_policy_with_no_step_interval(config_module):
+    cfg = draccus.parse(
+        config_module.RTCRolloutConfig,
+        args=[
+            *cli_args(), "--rlt.enabled=true", "--rlt.checkpoint=/nfs/policy/rlt/actor.pt",
+            "--rlt.mode=pose", "--rlt.pose_arm=right", "--rlt.pose_model=piper",
+            "--rlt.pose_target_deg=[0.1,30,-25,0,0,0]",
+            "--rlt.pose_enter_mm=10", "--rlt.pose_exit_mm=20",
+            "--rlt.pose_enter_deg=4", "--rlt.pose_exit_deg=8", "--rlt.pose_confirm_frames=3",
+        ],
+    )
+    rlt = cfg.remote_policy.rlt
+    assert rlt.mode == "pose" and rlt.pose_arm == "right"
+    assert rlt.pose_target_deg == [0.1, 30.0, -25.0, 0.0, 0.0, 0.0]
+    assert rlt.pose_confirm_frames == 3 and rlt.start_step is None and rlt.end_step is None
+    assert cfg.rlt_phase_toggle_key == "r"
+
+
 def test_rollout_cli_keeps_requested_sg_when_rlt_disabled(config_module):
     cfg = draccus.parse(config_module.RTCRolloutConfig, args=[*cli_args(), "--action_sg_window=7"])
     assert not cfg.remote_policy.rlt.enabled
@@ -317,6 +335,25 @@ def run_loop(config_module, monkeypatch, actions, toggles):
 
 def column(dataset, name):
     return [float(frame[name][0]) for frame in dataset.frames]
+
+
+def test_pose_transition_latches_feedback_in_command_space_during_wait(config_module, monkeypatch):
+    holds = []
+
+    def hold(self, obs):
+        holds.append(obs)
+        return {"joint.pos": obs["joint.pos"] - 2}
+
+    monkeypatch.setattr(FakeRobot, "position_hold_action", hold, raising=False)
+    monkeypatch.setattr(
+        FakeRemote, "refresh_hold_target", property(lambda self: self.get_calls == 2), raising=False
+    )
+    dataset, robot, _, _, _ = run_loop(
+        config_module, monkeypatch, [{"joint.pos": 8.0}, None, None, {"joint.pos": 7.0}], [False] * 4
+    )
+    assert len(holds) == 1
+    assert [cmd["joint.pos"] for cmd in robot.commands] == [8.0, 3.0, 3.0, 7.0]
+    assert column(dataset, "complementary_info.policy_available") == [1, 0, 0, 1]
 
 
 def test_waiting_policy_holds_observed_target_and_allows_takeover(config_module, monkeypatch):

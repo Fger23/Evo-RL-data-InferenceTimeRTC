@@ -40,10 +40,12 @@ from .protocol import (
     RLT_HEADER,
     RLT_OUTPUT_SG_HEADER,
     RLT_PHASE_HEADER,
+    RLT_POSE_HEADER,
     SESSION_HEADER,
     RTCActionChunk,
     RTCObservation,
     SessionInstructions,
+    rlt_request_active,
 )
 
 logger = logging.getLogger(__name__)
@@ -296,6 +298,7 @@ class RTCPolicyServer(services_pb2_grpc.AsyncInferenceServicer):
             (CURRENT_POSE_RECOVERY_HEADER, "1"),
             (RLT_HEADER, "1"),
             (RLT_PHASE_HEADER, "1"),
+            (RLT_POSE_HEADER, "1"),
             (RLT_OUTPUT_SG_HEADER, "1"),
         )
         if self.checkpoint_root is not None:
@@ -457,10 +460,7 @@ class RTCPolicyServer(services_pb2_grpc.AsyncInferenceServicer):
                 raise ValueError("Expected an RTCObservation")
             if observation.request_id < 0 or observation.start_step < 0 or observation.inference_delay < 0:
                 raise ValueError("Request ID, start_step and inference_delay must be non-negative")
-            if getattr(getattr(instructions, "rlt", None), "enabled", False) and (
-                type(observation.episode_step) is not int or observation.episode_step < 0
-            ):
-                raise ValueError("Scheduled RLT requires a non-negative episode_step")
+            rlt_request_active(getattr(instructions, "rlt", None), observation)
             prefix = observation.prev_chunk_left_over
             steps = observation.recovery_prefix_steps
             if type(steps) is not int or not 0 <= steps <= min(chunk_size, instructions.rtc.execution_horizon):
